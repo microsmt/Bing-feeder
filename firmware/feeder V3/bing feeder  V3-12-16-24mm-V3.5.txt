@@ -1,0 +1,244 @@
+// ============================================================
+//  Bing Feeder - 12/16/24mm -V3.5 -120ms     1102
+// STM32F103C8T6
+//  FUNCTION:
+//    - Motor start : PA5 rising edge (external trigger)
+//    - Motor stop  : PA3 rising edge, with blanking period (120ms)
+//    - PA4 rising edge : updates Flash-stored threshold 'a' (1~6 loop)
+//    - Counting logic : stops motor when b > a, resets b = 1
+//    - Blanking : prevents false stop triggers for 120ms after start
+// ============================================================
+
+#include "stm32f10x.h"
+#include <stdint.h>
+
+// ===== Global variables =====
+uint32_t b = 2;                       // Current count of PA3 pulses since last start
+uint32_t a;                           // Threshold value (stored in Flash)
+uint32_t c = 1;
+
+// ===== Blanking control variables =====
+volatile uint8_t encoderMute = 0;     // 1=blanking active, 0=allowed
+volatile uint32_t sysTickCounter = 0; // SysTick counter for delay
+
+// ===== Flash storage address =====
+#define FLASH_ADDR ((uint32_t)0x08010100)
+
+// ===== Flash operations =====
+void flash_read(uint32_t address, uint32_t *data) {
+  *data = *(uint32_t *)address;
+}
+
+void flash_erase_page(uint32_t page_address) {
+  FLASH_Unlock();
+  FLASH_ErasePage(page_address);
+  FLASH_Lock();
+}
+
+void flash_write(uint32_t address, uint32_t data) {
+  FLASH_Unlock();
+  FLASH_ProgramWord(address, data);
+  FLASH_Lock();
+}
+
+void update_flash_data(void) {
+  flash_read(FLASH_ADDR, &a);
+  if (a < 6) {
+        a++;  
+  } else {
+    a = 1;
+ }
+  flash_erase_page(FLASH_ADDR);
+  flash_write(FLASH_ADDR, a);
+}
+
+// ===== SysTick interrupt (1ms interval) =====
+void SysTick_Handler(void)
+{
+    if (sysTickCounter > 0) sysTickCounter--;
+}
+
+void SysTick_Init(void)
+{
+    if (SysTick_Config(SystemCoreClock / 1000))
+        while (1);
+    NVIC_SetPriority(SysTick_IRQn, 0x0F);
+}
+
+// ===== SysTick-based delay (in ms) =====
+void delay_ms(uint32_t ms)
+{
+    sysTickCounter = ms;
+    while (sysTickCounter != 0);
+}
+
+// ===== GPIO configuration =====
+void GPIO_Config(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_AFIO, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB | RCC_APB2Periph_AFIO, ENABLE);
+
+    // PA8, PA12 as auxiliary outputs
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_8 | GPIO_Pin_12;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+    
+    // PA6, PA7 as motor drive outputs (AIN1, AIN2)
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_6 | GPIO_Pin_7;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+    
+    // PB5 as brake/enable control
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_5;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOB, &GPIO_InitStructure);
+
+    // PA5, PA3, PA4 as inputs with EXTERNAL pull-up (floating input mode)
+    // Internal pull-up resistors are disabled - use external pull-up resistors
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_5 | GPIO_Pin_3 | GPIO_Pin_4;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+    
+    GPIO_ResetBits(GPIOA, GPIO_Pin_8 | GPIO_Pin_12);
+}
+    
+// ===== Motor control =====
+void Motor_Start(void)
+{
+    GPIO_SetBits(GPIOA, GPIO_Pin_6);
+    GPIO_ResetBits(GPIOA, GPIO_Pin_7);
+    GPIO_ResetBits(GPIOB, GPIO_Pin_5);
+}
+
+void Motor_Stop(void)
+{
+    GPIO_SetBits(GPIOA, GPIO_Pin_6 | GPIO_Pin_7);
+    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+}
+
+// ===== EXTI configuration (PA3, PA4, PA5) =====
+void EXTI_Config(void)
+{
+    EXTI_InitTypeDef EXTI_InitStructure;
+    NVIC_InitTypeDef NVIC_InitStructure;
+
+    // PA5 interrupt (start trigger)
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource5);
+    EXTI_InitStructure.EXTI_Line = EXTI_Line5;
+    EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
+    EXTI_InitStructure.EXTI_LineCmd = ENABLE;
+    EXTI_Init(&EXTI_InitStructure);
+
+    NVIC_InitStructure.NVIC_IRQChannel = EXTI9_5_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+
+    // PA3 interrupt (stop trigger)
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource3);
+    EXTI_InitStructure.EXTI_Line = EXTI_Line3;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
+    EXTI_Init(&EXTI_InitStructure);
+
+    NVIC_InitStructure.NVIC_IRQChannel = EXTI3_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+    
+    // PA4 interrupt (update Flash threshold)
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource4);
+    EXTI_InitStructure.EXTI_Line = EXTI_Line4;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
+    EXTI_Init(&EXTI_InitStructure);
+
+    NVIC_InitStructure.NVIC_IRQChannel = EXTI4_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+}
+
+// ===== Main program =====
+int main(void)
+{
+    SysTick_Init();      // Start SysTick for all delay functions
+    
+    GPIO_Config();
+    EXTI_Config();
+    flash_read(FLASH_ADDR, &a);
+    
+    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+    GPIO_ResetBits(GPIOB, GPIO_Pin_5);
+    delay_ms(1500);         // 1500  delay using SysTick
+    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+    
+    // Start N30 motor (auxiliary pulse)
+    GPIO_SetBits(GPIOA, GPIO_Pin_12);
+    GPIO_ResetBits(GPIOA, GPIO_Pin_8);
+    
+    // Motor stop (initial state)
+    GPIO_SetBits(GPIOA, GPIO_Pin_6 | GPIO_Pin_7);
+    
+    while (1)
+    {
+        // Blanking time = 120ms (debounce)
+        if (encoderMute == 1)
+        {
+            delay_ms(120);     // Wait 120ms using SysTick
+            encoderMute = 0;
+        }
+    }
+
+    return 0;
+}
+
+// ===== PA5 interrupt (start motor) =====
+void EXTI9_5_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(EXTI_Line5) != RESET)
+    {
+        Motor_Start();
+        encoderMute = 1;          // Enter blanking period
+        EXTI_ClearITPendingBit(EXTI_Line5);
+        EXTI_ClearITPendingBit(EXTI_Line3);
+    }
+}
+
+// ===== PA3 interrupt (stop motor) =====
+void EXTI3_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(EXTI_Line3) != RESET)
+    {
+        // Only execute stop when not in blanking period
+        if (encoderMute == 0)
+        {
+            if (b <= a) {
+                b++;
+                EXTI_ClearITPendingBit(EXTI_Line3);
+            } else {
+                b = 1;
+                Motor_Stop();
+                // N30 motor remains stopped
+            }
+        }
+        EXTI_ClearITPendingBit(EXTI_Line3);
+    }
+}
+
+// ===== PA4 interrupt (update Flash threshold) =====
+void EXTI4_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(EXTI_Line4) != RESET)
+    {
+        update_flash_data();      // Only updates 'a', does NOT start motor
+        EXTI_ClearITPendingBit(EXTI_Line4);
+    }
+}

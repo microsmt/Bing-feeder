@@ -1,0 +1,648 @@
+// ============================================================
+//  bing feeder -8mm- V3.5  1102
+//  STM32F103C8T6
+//  Function: Start motor via PA5 interrupt, PA4 timer scan, stop via PA3
+//  Blanking time: 120ms (debounce)
+//  Note: PA3, PA4, PA5 use external pull-up resistors (no internal pull-up)
+//  PA4: Timer scan + state machine + software debounce (300ms)
+//  新增功能：PA3计数值存储在Flash中，通过长按PA4切换1和2，即时生效
+//  长按3秒自动切换，无需松手，LED快闪3次确认
+// ============================================================
+
+#include "stm32f10x.h"
+#include <stdint.h>
+#include <string.h>
+
+// ===== 编译器优化控制 =====
+#if defined(__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050)
+    #define NO_OPTIMIZE __attribute__((optnone))
+#else
+    #define NO_OPTIMIZE
+#endif
+
+// ===== 宏定义 =====
+#define PA4_SCAN_INTERVAL   5    // PA4扫描间隔(ms)
+#define PA4_DEBOUNCE_COUNT  10   // 消抖计数(10次*5ms=50ms)
+#define PA4_MIN_INTERVAL    300  // 最小触发间隔(ms)
+#define BLANKING_TIME       120  // 消隐时间(ms)
+#define START_PULSE_TIME    5000 // 电机启动脉冲时间(ms) - 5秒
+#define LED_FLASH_INTERVAL  100  // LED闪烁间隔(ms) - 100ms快闪 (5Hz)
+
+// ===== 按键时长检测宏定义 =====
+#define SHORT_PRESS_TIME    1000 // 短按阈值 1秒
+#define LONG_PRESS_TIME     3000 // 长按阈值 3秒  ← 只改这里（从4000改为3000）
+
+// ===== Flash存储相关宏定义 =====
+#define FLASH_PAGE_SIZE     1024            // STM32F103C8T6 页面大小 1KB
+#define FLASH_USER_ADDR     0x0800FC00      // 用户数据存储地址（最后一个页面起始地址）
+#define FLASH_USER_END      0x0800FFFF      // 用户数据存储结束地址
+#define FLASH_MAGIC_NUMBER  0xA5A5A5A5      // 魔数，用于判断是否已初始化
+#define PA3_COUNT_MIN       1               // PA3计数最小值
+#define PA3_COUNT_MAX       2               // PA3计数最大值
+
+// ===== 用户数据结构体 =====
+typedef struct
+{
+    uint32_t magic;         // 魔数，判断是否已初始化
+    uint8_t  pa3CountValue; // PA3计数值（1或2）
+    uint8_t  reserved[3];   // 填充对齐
+} UserConfig_t;
+
+// ===== Global variables =====
+volatile uint8_t encoderMute = 0;        // 1=blanking active, 0=allowed
+volatile uint32_t sysTickCounter = 0;    // SysTick counter
+volatile uint8_t pa4KeyPressed = 0;      // PA4按键按下标志
+volatile uint32_t pa4TriggerMute = 0;    // PA4触发消隐计时(300ms冷却)
+volatile uint32_t ledFlashCounter = 0;   // LED闪烁计数器
+
+// ===== 新增变量 =====
+volatile uint8_t pa4PressFlag = 0;       // PA4按键按下标志（用于长按检测）
+volatile uint32_t pa4PressTime = 0;      // PA4按键按下持续时间(ms)
+volatile uint8_t pa3TriggerCount = 0;    // PA3触发计数
+volatile uint8_t pa3CountEnabled = 0;    // PA3计数使能
+
+// ===== 长按切换相关变量 =====
+volatile uint8_t longPressTriggered = 0; // 长按触发标志（在主循环中处理）
+volatile uint8_t ledFlashPending = 0;    // LED闪烁待处理标志
+volatile uint8_t ledFlashCount = 0;      // 需要闪烁的次数
+volatile uint16_t ledFlashInterval = 0;  // 闪烁间隔
+volatile uint8_t ledFlashState = 0;      // 当前闪烁状态（0=等待启动，1=亮，2=灭）
+volatile uint16_t ledFlashTimer = 0;     // 闪烁计时器
+
+// ===== 用户配置（从Flash读取或默认值） =====
+UserConfig_t g_userConfig;
+
+// ===== 函数声明 =====
+void PA4_Key_Scan(void);
+uint8_t Flash_ReadConfig(void);
+void Flash_SaveConfig(void);
+void Flash_ErasePage(uint32_t pageAddress);
+void Flash_WriteData(uint32_t address, uint32_t data);
+void LED_Indicate_PA3Count(void);
+void Process_LongPress(void);
+void Process_LED_Flash(void);
+void Start_LED_Flash(uint8_t count, uint16_t interval);
+void Motor_Start(void);
+void Motor_Stop(void);
+
+// ===== SysTick interrupt (1ms interval) =====
+void SysTick_Handler(void)
+{
+    if (sysTickCounter > 0) sysTickCounter--;
+    
+    // PA4触发消隐计时递减
+    if (pa4TriggerMute > 0) pa4TriggerMute--;
+    
+    // LED闪烁计时（用于快闪）
+    if (ledFlashCounter > 0) ledFlashCounter--;
+    
+    // LED闪烁状态机计时
+    if (ledFlashPending && ledFlashTimer > 0)
+    {
+        ledFlashTimer--;
+    }
+    
+    // PA4按键按下计时
+    if (pa4PressFlag)
+    {
+        pa4PressTime++;
+        
+        // ===== 长按检测（在中断中只设置标志，不执行延时操作） =====
+        if (pa4PressTime >= LONG_PRESS_TIME && !longPressTriggered)
+        {
+            longPressTriggered = 1;  // 设置标志，在主循环中处理
+            pa4PressFlag = 0;        // 停止计时
+        }
+    }
+    
+    // PA4按键扫描(每5ms执行一次)
+    static uint32_t scanCounter = 0;
+    scanCounter++;
+    if (scanCounter >= PA4_SCAN_INTERVAL)
+    {
+        scanCounter = 0;
+        PA4_Key_Scan();
+    }
+}
+
+// ===== SysTick initialization =====
+void SysTick_Init(void)
+{
+    if (SysTick_Config(SystemCoreClock / 1000))
+        while (1);
+    NVIC_SetPriority(SysTick_IRQn, 0x0F);
+}
+
+// ===== Precise delay (based on SysTick, in ms) =====
+void delay_ms_exact(uint32_t ms)
+{
+    sysTickCounter = ms;
+    while (sysTickCounter != 0);
+}
+
+// ===== 带LED闪烁的精确延时（用于启动脉冲） =====
+void delay_ms_with_flash(uint32_t ms)
+{
+    uint32_t remaining = ms;
+    uint8_t ledState = 0;
+    
+    // 初始状态：LED灭
+    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+    
+    while (remaining > 0)
+    {
+        // 每 LED_FLASH_INTERVAL ms 切换一次 LED 状态
+        if (ledFlashCounter == 0)
+        {
+            ledState = !ledState;
+            if (ledState)
+            {
+                GPIO_ResetBits(GPIOB, GPIO_Pin_5);  // PB5 低电平 → LED亮
+            }
+            else
+            {
+                GPIO_SetBits(GPIOB, GPIO_Pin_5);    // PB5 高电平 → LED灭
+            }
+            ledFlashCounter = LED_FLASH_INTERVAL;
+        }
+        
+        // 等待1ms
+        sysTickCounter = 1;
+        while (sysTickCounter != 0);
+        remaining--;
+    }
+    
+    // 延时结束后，恢复LED为熄灭状态
+    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+}
+
+// ===== Flash擦除页面 =====
+void Flash_ErasePage(uint32_t pageAddress)
+{
+    FLASH_Status flashStatus = FLASH_COMPLETE;
+    
+    // 解锁Flash
+    FLASH_Unlock();
+    
+    // 擦除页面
+    flashStatus = FLASH_ErasePage(pageAddress);
+    
+    // 锁定Flash
+    FLASH_Lock();
+    
+    // 检查擦除是否成功
+    if (flashStatus != FLASH_COMPLETE)
+    {
+        // 擦除失败，可以在这里添加错误处理
+        while(1);
+    }
+}
+
+// ===== Flash写入32位数据 =====
+void Flash_WriteData(uint32_t address, uint32_t data)
+{
+    FLASH_Status flashStatus = FLASH_COMPLETE;
+    
+    // 解锁Flash
+    FLASH_Unlock();
+    
+    // 写入数据
+    flashStatus = FLASH_ProgramWord(address, data);
+    
+    // 锁定Flash
+    FLASH_Lock();
+    
+    // 检查写入是否成功
+    if (flashStatus != FLASH_COMPLETE)
+    {
+        // 写入失败，可以在这里添加错误处理
+        while(1);
+    }
+}
+
+// ===== 从Flash读取配置 =====
+uint8_t Flash_ReadConfig(void)
+{
+    // 从Flash地址读取配置
+    uint32_t magic = *(uint32_t*)FLASH_USER_ADDR;
+    
+    // 检查魔数是否正确
+    if (magic == FLASH_MAGIC_NUMBER)
+    {
+        // 魔数正确，读取配置数据
+        UserConfig_t* pConfig = (UserConfig_t*)FLASH_USER_ADDR;
+        memcpy(&g_userConfig, pConfig, sizeof(UserConfig_t));
+        
+        // 验证计数值是否在有效范围内
+        if (g_userConfig.pa3CountValue < PA3_COUNT_MIN || 
+            g_userConfig.pa3CountValue > PA3_COUNT_MAX)
+        {
+            // 无效值，使用默认值
+            g_userConfig.pa3CountValue = 1;
+            return 0;
+        }
+        return 1;  // 读取成功
+    }
+    else
+    {
+        // 未初始化，使用默认值
+        g_userConfig.magic = FLASH_MAGIC_NUMBER;
+        g_userConfig.pa3CountValue = 1;
+        g_userConfig.reserved[0] = 0;
+        g_userConfig.reserved[1] = 0;
+        g_userConfig.reserved[2] = 0;
+        return 0;  // 未初始化
+    }
+}
+
+// ===== 保存配置到Flash =====
+void Flash_SaveConfig(void)
+{
+    // 更新魔数
+    g_userConfig.magic = FLASH_MAGIC_NUMBER;
+    
+    // 擦除整个页面
+    Flash_ErasePage(FLASH_USER_ADDR);
+    
+    // 写入配置数据（逐个写入）
+    Flash_WriteData(FLASH_USER_ADDR + 0, g_userConfig.magic);
+    Flash_WriteData(FLASH_USER_ADDR + 4, g_userConfig.pa3CountValue);
+    // reserved字段不需要写入，因为已经初始化为0
+}
+
+// ===== LED指示PA3计数值（上电时慢速指示） =====
+void LED_Indicate_PA3Count(void)
+{
+    uint8_t i;
+    uint8_t count = g_userConfig.pa3CountValue;
+    
+    // 关闭LED
+    GPIO_SetBits(GPIOB, GPIO_Pin_5);
+    delay_ms_exact(500);
+    
+    // 慢速闪烁 count 次，每次亮500ms，灭500ms
+    for (i = 0; i < count; i++)
+    {
+        GPIO_ResetBits(GPIOB, GPIO_Pin_5);  // LED亮
+        delay_ms_exact(500);
+        GPIO_SetBits(GPIOB, GPIO_Pin_5);    // LED灭
+        if (i < count - 1)
+        {
+            delay_ms_exact(500);
+        }
+    }
+    
+    // 额外延时，让用户看清
+    delay_ms_exact(500);
+}
+
+// ===== 启动LED闪烁（在主循环中处理） =====
+void Start_LED_Flash(uint8_t count, uint16_t interval)
+{
+    ledFlashCount = count;
+    ledFlashInterval = interval;
+    ledFlashState = 0;          // 等待启动
+    ledFlashTimer = 0;
+    ledFlashPending = 1;
+}
+
+// ===== 处理LED闪烁状态机（在主循环中调用） =====
+void Process_LED_Flash(void)
+{
+    if (!ledFlashPending)
+        return;
+    
+    switch (ledFlashState)
+    {
+        case 0:  // 等待启动
+            GPIO_SetBits(GPIOB, GPIO_Pin_5);  // 确保LED灭
+            ledFlashTimer = 200;              // 初始等待200ms
+            ledFlashState = 1;
+            break;
+            
+        case 1:  // LED亮
+            if (ledFlashTimer == 0)
+            {
+                GPIO_ResetBits(GPIOB, GPIO_Pin_5);  // LED亮
+                ledFlashTimer = ledFlashInterval;
+                ledFlashState = 2;
+            }
+            break;
+            
+        case 2:  // LED灭
+            if (ledFlashTimer == 0)
+            {
+                GPIO_SetBits(GPIOB, GPIO_Pin_5);    // LED灭
+                ledFlashCount--;
+                
+                if (ledFlashCount > 0)
+                {
+                    ledFlashTimer = ledFlashInterval;
+                    ledFlashState = 1;  // 继续下一次闪烁
+                }
+                else
+                {
+                    ledFlashPending = 0;  // 闪烁完成
+                    ledFlashState = 0;
+                    GPIO_SetBits(GPIOB, GPIO_Pin_5);  // 确保LED灭
+                }
+            }
+            break;
+    }
+}
+
+// ===== PA4按键扫描函数(定时器扫描) =====
+void PA4_Key_Scan(void)
+{
+    static uint8_t debounceCounter = 0;
+    static uint8_t lastStableState = 0;
+    static uint8_t lastKeyState = 0;  // 上一次稳定状态
+    
+    uint8_t currentState = GPIO_ReadInputDataBit(GPIOA, GPIO_Pin_4);
+    
+    // 消抖：当前状态与稳定状态相同
+    if (currentState == lastStableState)
+    {
+        if (debounceCounter < PA4_DEBOUNCE_COUNT)
+        {
+            debounceCounter++;
+            if (debounceCounter >= PA4_DEBOUNCE_COUNT)
+            {
+                // 稳定状态确认
+                // 检测下降沿：上次高电平，当前低电平（按键按下）
+                if ((lastKeyState == Bit_SET) && (currentState == Bit_RESET))
+                {
+                    // 按键按下，开始计时
+                    pa4PressFlag = 1;
+                    pa4PressTime = 0;
+                }
+                
+                // 检测上升沿：上次低电平，当前高电平（按键释放）
+                if ((lastKeyState == Bit_RESET) && (currentState == Bit_SET))
+                {
+                    // 按键释放
+                    if (pa4PressFlag)
+                    {
+                        pa4PressFlag = 0;
+                        
+                        // 如果是短按（<1秒）且长按没有被触发
+                        if (!longPressTriggered && pa4PressTime < SHORT_PRESS_TIME)
+                        {
+                            // ===== 短按 < 1秒：原有功能（启动电机） =====
+                            pa4KeyPressed = 1;
+                        }
+                    }
+                    // 长按已经在SysTick中设置了longPressTriggered标志
+                }
+                
+                // 更新上一次稳定状态
+                lastKeyState = currentState;
+            }
+        }
+    }
+    else
+    {
+        // 状态变化，复位计数器
+        debounceCounter = 0;
+        lastStableState = currentState;
+    }
+}
+
+// ===== 处理长按切换（在主循环中调用） =====
+void Process_LongPress(void)
+{
+    if (longPressTriggered)
+    {
+        longPressTriggered = 0;  // 清除标志
+        
+        // ===== 切换PA3计数值（1 ↔ 2） =====
+        if (g_userConfig.pa3CountValue == 1)
+        {
+            g_userConfig.pa3CountValue = 2;
+        }
+        else
+        {
+            g_userConfig.pa3CountValue = 1;
+        }
+        
+        // 保存到Flash
+        Flash_SaveConfig();
+        
+        // 重置PA3计数
+        pa3TriggerCount = 0;
+        pa3CountEnabled = 0;
+        
+        // ===== LED快闪3下确认 =====
+        Start_LED_Flash(3, 100);
+        
+        // 如果有电机在运行，停止电机
+        if (encoderMute == 0)
+        {
+            Motor_Stop();
+        }
+    }
+}
+
+// ===== GPIO configuration =====
+void GPIO_Config(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_AFIO, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB | RCC_APB2Periph_AFIO, ENABLE);
+
+    // PA8, PA12 as motor control outputs (spare)
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_8 | GPIO_Pin_12;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+
+    // PA6, PA7 as motor drive outputs (AIN1, AIN2)
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_6 | GPIO_Pin_7;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+
+    // PB5 as LED (low level active)
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_5;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOB, &GPIO_InitStructure);
+
+    // PA5, PA3, PA4 作为输入(外部上拉)
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_5 | GPIO_Pin_3 | GPIO_Pin_4;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(GPIOA, &GPIO_InitStructure);
+
+    // Initial outputs low
+    GPIO_ResetBits(GPIOA, GPIO_Pin_8 | GPIO_Pin_12);
+}
+
+// ===== Motor start =====
+void Motor_Start(void)
+{
+    GPIO_SetBits(GPIOA, GPIO_Pin_6);   // AIN1 high
+    GPIO_ResetBits(GPIOA, GPIO_Pin_7); // AIN2 low
+    GPIO_ResetBits(GPIOB, GPIO_Pin_5); // LED亮（低电平点亮）
+    GPIO_SetBits(GPIOA, GPIO_Pin_12);  // auxiliary high
+    GPIO_ResetBits(GPIOA, GPIO_Pin_8); // auxiliary low
+    
+    // 使能PA3计数（从Flash读取计数值）
+    pa3CountEnabled = 1;
+    pa3TriggerCount = 0;  // 重置计数
+}
+
+// ===== Motor stop =====
+void Motor_Stop(void)
+{
+    GPIO_SetBits(GPIOA, GPIO_Pin_6 | GPIO_Pin_7); // brake
+    GPIO_SetBits(GPIOB, GPIO_Pin_5);              // LED灭
+    GPIO_SetBits(GPIOA, GPIO_Pin_12);
+    GPIO_SetBits(GPIOA, GPIO_Pin_8);
+    
+    // 重置PA3计数
+    pa3TriggerCount = 0;
+    pa3CountEnabled = 0;
+}
+
+// ===== EXTI interrupt configuration (PA3, PA5 only - PA4 removed) =====
+void EXTI_Config(void)
+{
+    EXTI_InitTypeDef EXTI_InitStructure;
+    NVIC_InitTypeDef NVIC_InitStructure;
+
+    // ---- PA5 interrupt (start trigger) ----
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource5);
+    EXTI_InitStructure.EXTI_Line = EXTI_Line5;
+    EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
+    EXTI_InitStructure.EXTI_LineCmd = ENABLE;
+    EXTI_Init(&EXTI_InitStructure);
+
+    NVIC_InitStructure.NVIC_IRQChannel = EXTI9_5_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+
+    // ---- PA3 interrupt (stop trigger) ----
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource3);
+    EXTI_InitStructure.EXTI_Line = EXTI_Line3;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Rising;
+    EXTI_Init(&EXTI_InitStructure);
+
+    NVIC_InitStructure.NVIC_IRQChannel = EXTI3_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0x01;
+    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+
+    // ---- PA4 interrupt removed - now handled by timer scan ----
+}
+
+// ===== Main program =====
+int main(void)
+{
+    SystemInit();
+    SysTick_Init();
+
+    GPIO_Config();
+    EXTI_Config();
+
+    // ===== 从Flash读取配置 =====
+    Flash_ReadConfig();
+    
+    // 上电指示当前PA3计数值（慢速指示）
+    LED_Indicate_PA3Count();
+
+    // Initial state: motor stopped, LED off
+    GPIO_SetBits(GPIOA, GPIO_Pin_6 | GPIO_Pin_7);
+    GPIO_SetBits(GPIOB, GPIO_Pin_5);    // PB5 高 → LED灭
+    GPIO_SetBits(GPIOA, GPIO_Pin_12);
+    GPIO_SetBits(GPIOA, GPIO_Pin_8);
+
+    // Give a start pulse to the N20 motor (5秒) - LED快闪
+    GPIO_SetBits(GPIOA, GPIO_Pin_12);
+    GPIO_ResetBits(GPIOA, GPIO_Pin_8);
+    delay_ms_with_flash(START_PULSE_TIME);  // 5秒延时，期间LED快闪
+    GPIO_SetBits(GPIOA, GPIO_Pin_12);
+    GPIO_SetBits(GPIOA, GPIO_Pin_8);
+
+    while (1)
+    {
+        // ===== 处理长按切换（非阻塞） =====
+        Process_LongPress();
+        
+        // ===== 处理LED闪烁（非阻塞） =====
+        Process_LED_Flash();
+        
+        // 处理PA4按键按下事件（短按）
+        if (pa4KeyPressed)
+        {
+            pa4KeyPressed = 0;  // 清除标志
+            
+            // 检查300ms冷却
+            if (pa4TriggerMute == 0)
+            {
+                if (encoderMute == 0)
+                {
+                    GPIO_SetBits(GPIOA, GPIO_Pin_12);
+                    GPIO_SetBits(GPIOA, GPIO_Pin_8);
+                    Motor_Start();
+                    encoderMute = 1;
+                    pa4TriggerMute = PA4_MIN_INTERVAL;  // 300ms冷却
+                }
+            }
+        }
+        
+        // 处理120ms消隐时间
+        if (encoderMute == 1)
+        {
+            delay_ms_exact(BLANKING_TIME);  // 使用精确延时
+            encoderMute = 0;
+        }
+    }
+}
+
+// ===== PA5 interrupt handler (start trigger) =====
+void EXTI9_5_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(EXTI_Line5) != RESET)
+    {
+        if (encoderMute == 0)
+        {
+            GPIO_SetBits(GPIOA, GPIO_Pin_12);
+            GPIO_SetBits(GPIOA, GPIO_Pin_8);
+            Motor_Start();
+            encoderMute = 1;
+        }
+        EXTI_ClearITPendingBit(EXTI_Line5);
+    }
+}
+
+// ===== PA3 interrupt handler (stop trigger) =====
+void EXTI3_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(EXTI_Line3) != RESET)
+    {
+        if (encoderMute == 0)
+        {
+            if (pa3CountEnabled)
+            {
+                // 从内存读取计数值（即时生效）
+                uint8_t requiredCount = g_userConfig.pa3CountValue;
+                
+                pa3TriggerCount++;
+                
+                // 达到设定值，停止电机
+                if (pa3TriggerCount >= requiredCount)
+                {
+                    Motor_Stop();
+                    pa3TriggerCount = 0;
+                    pa3CountEnabled = 0;
+                }
+            }
+        }
+        EXTI_ClearITPendingBit(EXTI_Line3);
+    }
+}
